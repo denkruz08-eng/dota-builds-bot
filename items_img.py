@@ -456,7 +456,7 @@ def build_heroes_grid(heroes: list[dict], out_path: str,
         return None
     PAD2 = 10
     GAP = 14
-    LABEL_H = 40
+    LABEL_H = 58  # три строки EN-имени целиком, без обрезания
     cell_w = icon_w + GAP
     cell_h = icon_h + PAD2 + LABEL_H
     rows = (len(heroes) + per_row - 1) // per_row
@@ -476,7 +476,7 @@ def build_heroes_grid(heroes: list[dict], out_path: str,
         else:
             draw.rectangle([x, y, x + icon_w, y + icon_h], fill=(30, 36, 48))
 
-        lines, f_name = _fit_name(draw, h["en"], icon_w - 4)
+        lines, f_name = _fit_name(draw, h["en"], icon_w - 4, max_lines=3)
         line_h = int(getattr(f_name, "size", 12) * 1.25)
         ty = y + icon_h + PAD2 + max(0, (LABEL_H - line_h * len(lines)) // 2)
         for ln in lines:

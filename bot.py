@@ -42,6 +42,7 @@ import hero_picker as picker
 import items_img
 import opendota
 import patch
+import patch_digest
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -143,15 +144,6 @@ def find_hero(query: str):
     return picker.fuzzy_find(query, limit=24)
 
 
-def hero_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📜 Список героев", callback_data="page:0")],
-        [InlineKeyboardButton(text="🔍 Быстрый поиск", callback_data="search")],
-        [InlineKeyboardButton(text="🎲 Герой дня", callback_data="daily"),
-         InlineKeyboardButton(text="⚔️ Контр-пик", callback_data="counter")],
-    ])
-
-
 # постоянное меню снизу (над полем ввода)
 MENU_HOME = "🏠 Главное меню"
 MENU_PICK = "🛡 Выбрать героя"
@@ -160,6 +152,7 @@ MENU_META = "📊 Мета патча"
 MENU_COUNTER = "⚔️ Контр-пик"
 MENU_DAILY = "🎲 Герой дня"
 MENU_MATCH = "📈 Разбор матча"
+MENU_PATCH = "📰 Новый патч"
 
 
 def main_menu_kb() -> ReplyKeyboardMarkup:
@@ -168,18 +161,13 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
             [KeyboardButton(text=MENU_PICK), KeyboardButton(text=MENU_FIND)],
             [KeyboardButton(text=MENU_META), KeyboardButton(text=MENU_COUNTER)],
             [KeyboardButton(text=MENU_DAILY), KeyboardButton(text=MENU_MATCH)],
+            [KeyboardButton(text=MENU_PATCH)],
             [KeyboardButton(text=MENU_HOME)],
         ],
         resize_keyboard=True,
         is_persistent=True,
         input_field_placeholder="Выбери героя или напиши его имя…",
     )
-
-
-def hero_nav_rows(page: int, total_pages: int, filter_key: str = "all"):
-    """Навигация компактной сетки (для старых вызовов)."""
-    kb = picker.hero_grid_keyboard([], filter_key, page, total_pages)
-    return kb.inline_keyboard[:1] + kb.inline_keyboard[-1:]
 
 
 def hero_card_keyboard(slug: str, en: str) -> InlineKeyboardMarkup:
@@ -197,7 +185,7 @@ def hero_card_keyboard(slug: str, en: str) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="📖 Гайды", callback_data=f"dbguide:{slug}"),
-            InlineKeyboardButton(text="🩹 Патч", callback_data=f"changes:{slug}"),
+            InlineKeyboardButton(text="📋 В патче", callback_data=f"changes:{slug}"),
             InlineKeyboardButton(text="🔄 Обновить", callback_data=f"hero:{slug}"),
         ],
         [
@@ -765,10 +753,23 @@ async def send_filters(chat_id, bot: Bot, message: Message | None = None):
     await bot.send_message(chat_id, text, reply_markup=kb)
 
 
-async def send_hero_list(chat_id, page: int, bot: Bot,
-                         message: Message | None = None):
-    """Совместимость со старыми хендлерами: полный список, новая сетка."""
-    await send_picker(chat_id, bot, message, filter_key="all", page=page)
+async def send_patch_digest(target) -> None:
+    """Отправляет ИИ-разбор патча: сначала «часики», потом готовый текст."""
+    placeholder = await target.answer("⏳ Собираю разбор свежего патча…")
+    try:
+        digest = await asyncio.to_thread(patch_digest.get_digest)
+        text = (f"📰 <b>Разбор патча {esc(digest['version'])}</b>\n"
+                f"<i>{esc(digest['title'])}</i>\n\n"
+                f"{digest['text']}\n\n"
+                f'<a href="{esc(digest["url"])}">Original patch notes →</a>\n'
+                f"<i>Источник: Steam News · dota2.com · "
+                f"{'Gemini' if digest['source'] == 'gemini' else 'локальный разбор'}</i>")
+        await placeholder.edit_text(text, disable_web_page_preview=True)
+    except Exception:  # noqa: BLE001
+        log.exception("patch digest failed")
+        await placeholder.edit_text(
+            "📰 Не удалось получить разбор патча. Попробуй позже или проверь "
+            "соединение с Steam News.")
 
 
 # ----------------------------------------------------------------------------
@@ -782,7 +783,7 @@ START_TEXT = (
     "🛡 <b>Выбрать героя</b> — постер, сборки и винрейт\n"
     "🔍 <b>Быстрый поиск</b> — напиши имя или сленг: <code>цмка</code>, <code>ам</code>, <code>тракса</code>\n"
     "📊 <b>Мета по MMR</b> · ⚔️ <b>Контр-пик</b> · 🎲 <b>Герой дня</b>\n"
-    "📈 <b>Разбор матча</b> · 🏠 <b>Главное меню</b>\n"
+    "📈 <b>Разбор матча</b> · 📰 <b>Новый патч</b> (разбор от ИИ) · 🏠 <b>Главное меню</b>\n"
     "\n"
     "<blockquote>📊 Карточка героя с dotabuff · про-билды <b>Pos 1–5</b> ·"
     " иконки предметов · тайминги закупа · таланты</blockquote>\n"
@@ -953,6 +954,12 @@ async def cmd_search(m: Message, state: FSMContext):
                    "например: <i>цмка</i>, <i>ам</i>, <i>сф</i>, <i>тракса</i>, <i>инв</i>")
 
 
+@router.message(Command("patch"))
+async def cmd_patch(m: Message):
+    """📰 Разбор свежего патча (Steam News + LLM, кэш по версии)."""
+    await send_patch_digest(m)
+
+
 @router.message(Command("meta"))
 async def cmd_meta(m: Message, state: FSMContext):
     await state.clear()
@@ -990,7 +997,7 @@ async def cmd_counter(m: Message, state: FSMContext):
 
 # кнопки нижнего меню (регистрируется до поиска, чтобы работали в любом состоянии)
 @router.message(F.text.in_({MENU_HOME, MENU_PICK, MENU_FIND, MENU_META,
-                            MENU_COUNTER, MENU_DAILY, MENU_MATCH}))
+                            MENU_COUNTER, MENU_DAILY, MENU_MATCH, MENU_PATCH}))
 async def on_menu_button(m: Message, state: FSMContext):
     await state.clear()
     if m.text == MENU_PICK:
@@ -1009,6 +1016,8 @@ async def on_menu_button(m: Message, state: FSMContext):
     elif m.text == MENU_MATCH:
         await state.set_state(Match.waiting)
         await m.answer(MATCH_PROMPT)
+    elif m.text == MENU_PATCH:
+        await send_patch_digest(m)
     else:
         await send_start(m)
 
@@ -1264,13 +1273,9 @@ async def run_counter(m: Message, raw: str):
 
 # ---------------------------------------------------------------------------
 # Премиум-эмодзи (custom emoji): бот может слать их, только если у него есть
-# купленный на Fragment юзернейм. Здесь собираем emoji-id из присланных
-# сообщений, чтобы вставить их в текст через <tg-emoji emoji-id="...">.
+# купленный на Fragment юзернейм. Пока просто собираем и показываем emoji-id
+# из присланных сообщений (встроенной подстановки в оформление нет).
 # ---------------------------------------------------------------------------
-def tg_emoji(char: str, emoji_id: str) -> str:
-    return f'<tg-emoji emoji-id="{emoji_id}">{char}</tg-emoji>'
-
-
 def _has_custom_emoji(m: Message) -> bool:
     return bool(m.entities) and any(e.type == "custom_emoji" for e in m.entities)
 
@@ -1282,7 +1287,8 @@ async def on_custom_emoji(m: Message):
     if ids:
         body = "\n".join(f"<code>{i}</code>" for i in ids)
         await m.answer("🆔 <b>Custom emoji IDs</b>\n" + body +
-                       "\n\nПришли эти ID мне — вставлю их в оформление.")
+                       '\n\nЭти ID можно использовать в разметке '
+                       '<code>&lt;tg-emoji emoji-id="..."&gt;</code>.')
 
 
 @router.message(F.text, Search.waiting)
@@ -1528,8 +1534,9 @@ async def cb_changes(cq: CallbackQuery):
 @router.callback_query(F.data == "favclear")
 @router.callback_query(F.data.startswith("profile:"))
 async def cb_legacy_button(cq: CallbackQuery):
-    """Кнопки из старых сообщений: избранное и профиль больше не нужны."""
-    await cq.answer("Эта кнопка больше не используется — открой героя заново 🙂")
+    """Совместимость со старыми сообщениями: избранное/профиль убраны."""
+    await cq.answer("Эта кнопка из старого сообщения — теперь не работает. "
+                    "Открой героя заново через /start 🙂")
 
 
 @router.callback_query(F.data == "counter")
@@ -1810,6 +1817,7 @@ async def main():
                 BotCommand(command="counter", description="⚔️ Контр-пик по драфту"),
                 BotCommand(command="daily", description="🎲 Герой дня"),
                 BotCommand(command="match", description="📈 Разбор матча"),
+                BotCommand(command="patch", description="📰 Разбор нового патча"),
             ])
         except Exception:  # noqa: BLE001
             log.warning("не удалось установить команды меню")

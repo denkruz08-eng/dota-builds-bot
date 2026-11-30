@@ -10,12 +10,17 @@ import re
 from pathlib import Path
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from curl_cffi import requests as crequests
 
 import dotabuff
 import opendota
 
 PAGE_SIZE = 16  # 4x4 на коллаже, целиком помещается на телефоне
 MAX_RECENT = 6
+
+# Официальный список героев dota2.com. Используется как белый список:
+# в интерфейс попадают только реально существующие герои с их EN-именами.
+OFFICIAL_URL = "https://www.dota2.com/datafeed/herolist?language=english"
 
 ATTR_ICONS = {"str": "🔴", "agi": "🟢", "int": "🔵", "all": "🟣"}
 ATTR_LABELS = {"str": "Сила", "agi": "Ловкость", "int": "Интеллект",
@@ -349,18 +354,6 @@ SLANG = {
     "Winter Wyvern ": ["зимняя"],
 }
 
-SHORT = {
-    "Ancient Apparition": "AA", "Anti-Mage": "AM", "Crystal Maiden": "CM",
-    "Outworld Destroyer": "OD", "Phantom Assassin": "PA", "Queen of Pain": "QoP",
-    "Shadow Fiend": "SF", "Shadow Shaman": "SS", "Windranger": "WR",
-    "Earth Spirit": "ES", "Earthshaker": "ESh", "Faceless Void": "FV",
-    "Juggernaut": "Jugg", "Legion Commander": "LC", "Lone Druid": "LD",
-    "Nature's Prophet": "NP", "Night Stalker": "NS", "Phantom Lancer": "PL",
-    "Shadow Demon": "SD", "Skywrath Mage": "Sky", "Spirit Breaker": "SB",
-    "Templar Assassin": "TA", "Terrorblade": "TB", "Tidehunter": "Tide",
-    "Treant Protector": "Treant", "Vengeful Spirit": "VS", "Void Spirit": "VS",
-    "Winter Wyvern": "WW", "Witch Doctor": "WD", "Wraith King": "WK",
-}
 
 _INDEX = None
 
@@ -368,6 +361,28 @@ _INDEX = None
 def _norm(value) -> str:
     s = str(value or "").lower().replace("ё", "е")
     return re.sub(r"[^a-z0-9а-я]", "", s)
+
+
+_official_cache: set[str] | None = None
+
+
+def _official_names(force: bool = False) -> set[str]:
+    """EN-имена из официального datafeed dota2.com (кэш на процесс)."""
+    global _official_cache
+    if _official_cache is not None and not force:
+        return _official_cache
+    try:
+        r = crequests.get(OFFICIAL_URL, impersonate="chrome", timeout=20)
+        if r.status_code != 200:
+            _official_cache = set()
+            return _official_cache
+        rows = (r.json().get("result") or {}).get("data", {}).get("heroes") or []
+        names = {(h.get("name_english_loc") or h.get("name_loc") or "").strip()
+                 for h in rows}
+        _official_cache = {n for n in names if n}
+    except Exception:  # noqa: BLE001
+        _official_cache = set()
+    return _official_cache
 
 
 def _load_ru() -> dict:
@@ -400,6 +415,12 @@ def build_index(force: bool = False) -> list[dict]:
         except Exception:  # noqa: BLE001
             base = []
 
+    # Белый список официальных имён. Если сайт недоступен — оставляем
+    # локальный список, но никогда не добавляем выдуманных героев вручную.
+    official = _official_names()
+    if official:
+        base = [h for h in base if h.get("en") in official]
+
     ru_map = _load_ru()
     od_map = _load_opendota()
     out = []
@@ -413,6 +434,7 @@ def build_index(force: bool = False) -> list[dict]:
                     "agility": "agi", "int": "int", "intelligence": "int",
                     "all": "all", "universal": "all"}.get(raw_attr, "all")
         roles = od.get("roles") or static_roles
+        # RU-имя и сленг идут ТОЛЬКО в поиск (fuzzy_find), не в кнопки/картинку.
         info = ru_map.get(en) or {}
         aliases = set(info.get("aliases") or [])
         if info.get("ru"):
@@ -433,7 +455,7 @@ def build_index(force: bool = False) -> list[dict]:
             "_norms": norms,
             "_en_norm": _norm(en),
         })
-    out.sort(key=lambda h: h["en"])
+    out.sort(key=lambda h: h["en"].lower())
     _INDEX = out
     return out
 
@@ -540,13 +562,8 @@ def filter_title(filter_key: str) -> str:
 
 
 def short_label(h: dict) -> str:
-    en = h.get("en") or ""
-    if en in SHORT:
-        return SHORT[en]
-    ru = h.get("ru") or ""
-    if 0 < len(ru) <= 10:
-        return ru
-    return (en.split()[0] if en else "?")[:10]
+    """Только оригинальное EN-имя. RU и сленг нужны лишь для поиска ввода."""
+    return h.get("en") or "?"
 
 
 def filters_keyboard() -> InlineKeyboardMarkup:
@@ -609,24 +626,12 @@ def hero_grid_keyboard(chunk: list[dict], filter_key: str, page: int,
 
 
 def results_keyboard(matches: list[dict]) -> InlineKeyboardMarkup:
-    """2–5 совпадений: по 2 в ряд, короткое имя + роль."""
+    """2–5 совпадений: по 2 в ряд, только EN-имена без сокращений и ролей."""
     rows = []
     for i in range(0, len(matches), 2):
-        row = []
-        for h in matches[i:i + 2]:
-            label = short_label(h)
-            role = ""
-            for hrole in (h.get("roles") or []):
-                if str(hrole).lower() in ("carry", "support", "initiator",
-                                          "nuker", "disabler", "durable",
-                                          "pusher", "escape"):
-                    role = {"carry": "Carry", "support": "Sup",
-                            "initiator": "Init", "nuker": "Nuke",
-                            "disabler": "Dis", "durable": "Tank",
-                            "pusher": "Push", "escape": "Esc"}[str(hrole).lower()]
-                    break
-            text = f"{label} · {role}" if role else label
-            row.append(InlineKeyboardButton(text=text,
-                                            callback_data=f"hero:{h['slug']}"))
-        rows.append(row)
+        rows.append([
+            InlineKeyboardButton(text=short_label(h),
+                                 callback_data=f"hero:{h['slug']}")
+            for h in matches[i:i + 2]
+        ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
